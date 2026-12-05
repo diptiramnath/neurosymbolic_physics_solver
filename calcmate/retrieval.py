@@ -7,6 +7,10 @@ from typing import Protocol
 
 from calcmate.models import ExtractedProblem, RetrievedCase
 
+from calcmate.knowledge_graph import load_default_graph
+from calcmate.wl import wl_histogram, wl_kernel
+from calcmate.wl_graph import case_to_wl_graph, query_to_wl_graph
+
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CASE_DIR = PROJECT_ROOT / "data" / "cases"
@@ -125,7 +129,7 @@ class FaissCaseRetriever:
         cases_path: Path | str = DEFAULT_CASES_JSONL,
         index_path: Path | str = DEFAULT_FAISS_INDEX,
         meta_path: Path | str = DEFAULT_FAISS_META,
-        embedding_model: str = DEFAULT_EMBEDDING_MODEL,
+        embedding_model: str = DEFAULT_EMBEDDING_MODEL,graph=None
     ) -> None:
         self.cases_path = Path(cases_path)
         self.index_path = Path(index_path)
@@ -136,19 +140,25 @@ class FaissCaseRetriever:
         self._case_ids: list[str] = []
         self._model = None
         self._load_backend()
+        self.graph = graph or load_default_graph()
+        self._case_wl = {
+            c.case_id: wl_histogram(*case_to_wl_graph(c, self.graph)) for c in self.cases
+        }
 
     def retrieve(self, problem: ExtractedProblem, top_k: int = 3) -> list[RetrievedCase]:
         query_text = self._query_text(problem)
         vector = self._embed([query_text])
         distances, indices = self._index_search(vector, top_k=max(top_k * 4, top_k))
         candidates: list[RetrievedCase] = []
+        query_wl = wl_histogram(*query_to_wl_graph(problem, self.graph))
         for distance, index in zip(distances[0], indices[0]):
             if index < 0 or index >= len(self.cases):
                 continue
             case = self.cases[index]
-            semantic_score = float(1.0 / (1.0 + distance))
+            semantic_score = max(0.0, float(distance))
             structural_score = self._structural_score(problem, case)
-            total_score = semantic_score * 0.7 + structural_score * 0.3
+            wl_score = wl_kernel(query_wl, self._case_wl[case.case_id])
+            total_score = semantic_score * 0.7 + structural_score * 0.3 + wl_score * 0.5
             candidates.append(
                 RetrievedCase(
                     case_id=case.case_id,
